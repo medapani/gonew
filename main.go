@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -16,8 +18,15 @@ var appVersion = ""
 //go:embed templates/*
 var templateFS embed.FS
 
-const projectNamePlaceholder = "{{PROJECT_NAME}}"
+const (
+	projectNamePlaceholder = "{{PROJECT_NAME}}"
+	projectUsage           = "usage: gonew [-workflows] [-goreleaser] <project_name>"
+)
 
+// Goのインポートパスに使えるASCII文字に絞り、生成するシェルコマンドや設定に構文を持ち込ませない。
+var projectNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.+~-]+$`)
+
+// main はCLIを実行し、失敗時にエラーを標準エラー出力に書き出す。
 func main() {
 	if err := run(os.Args); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -25,24 +34,63 @@ func main() {
 	}
 }
 
+// run は引数に応じてバージョンを表示するか、プロジェクトを初期化する。
 func run(args []string) error {
+	if len(args) < 2 {
+		return errors.New(projectUsage)
+	}
 	if len(args) == 2 && args[1] == "-v" {
 		fmt.Println(appVersion)
 		return nil
 	}
 
-	if len(args) != 2 {
-		return errors.New("usage: gonew <project_name>")
+	projectName, withRelease, err := parseProjectArgs(args[1:])
+	if err != nil {
+		return err
 	}
 
-	projectName := strings.TrimSpace(args[1])
+	return createProject(projectName, withRelease)
+}
+
+// parseProjectArgs はプロジェクト名と、リリース関連ファイルの生成に必要なフラグの組み合わせを読み取る。
+func parseProjectArgs(args []string) (string, bool, error) {
+	var projectName string
+	var hasProjectName, workflows, goreleaser bool
+
+	for _, arg := range args {
+		switch arg {
+		case "-workflows":
+			workflows = true
+		case "-goreleaser":
+			goreleaser = true
+		default:
+			if hasProjectName || strings.HasPrefix(arg, "-") {
+				return "", false, errors.New(projectUsage)
+			}
+
+			projectName = strings.TrimSpace(arg)
+			hasProjectName = true
+		}
+	}
+
+	if !hasProjectName {
+		return "", false, errors.New(projectUsage)
+	}
 	if projectName == "" {
-		return errors.New("project name must not be empty")
-	}
-	if strings.Contains(projectName, string(os.PathSeparator)) {
-		return errors.New("project name must not include path separators")
+		return "", false, errors.New("project name must not be empty")
 	}
 
+	// ディレクトリ名、Goのモジュール名、各テンプレートに同じ値を使う。
+	// 区切り文字やシェル、YAMLの構文に使われる文字はファイルを作成する前に拒否する。
+	if !projectNamePattern.MatchString(projectName) || strings.HasSuffix(projectName, ".") || strings.HasPrefix(projectName, "-") {
+		return "", false, fmt.Errorf("invalid project name: %q", projectName)
+	}
+
+	return projectName, workflows && goreleaser, nil
+}
+
+// createProject は標準テンプレートを配置し、GoモジュールとGitリポジトリを初期化する。
+func createProject(projectName string, withRelease bool) error {
 	projectDir := filepath.Join(".", projectName)
 	if _, err := os.Stat(projectDir); err == nil {
 		return fmt.Errorf("directory already exists: %s", projectDir)
@@ -124,14 +172,67 @@ func run(args []string) error {
 	if err := runCommand(projectDir, "go", "mod", "init", projectName); err != nil {
 		return fmt.Errorf("go mod init failed: %w", err)
 	}
-	if err := runCommand(projectDir, "git", "init"); err != nil {
+
+	gitArgs := []string{"init"}
+	if withRelease {
+		// ワークフローが起動するブランチに初期ブランチを合わせる。
+		gitArgs = append(gitArgs, "-b", "main")
+	}
+	if err := runCommand(projectDir, "git", gitArgs...); err != nil {
 		return fmt.Errorf("git init failed: %w", err)
+	}
+
+	if withRelease {
+		if err := writeReleaseFiles(projectDir, projectName); err != nil {
+			return err
+		}
 	}
 
 	fmt.Printf("project created: %s\n", projectDir)
 	return nil
 }
 
+// writeReleaseFiles はGitHub Actions、Release Please、GoReleaserの設定を配置する。
+func writeReleaseFiles(projectDir string, projectName string) error {
+	files := []struct {
+		source      string
+		destination string
+	}{
+		{"t_goreleaser.yaml", ".goreleaser.yaml"},
+		{"t_release-please-config.json", "release-please-config.json"},
+		{"t_release-please-manifest.json", ".release-please-manifest.json"},
+		{"t_github/workflows/t_release-with-goreleaser.yml", ".github/workflows/release-with-goreleaser.yml"},
+	}
+
+	replacer := strings.NewReplacer(
+		projectNamePlaceholder, projectName,
+		"{{BINARY_NAME}}", projectName,
+	)
+
+	workflowDir := filepath.Join(projectDir, ".github", "workflows")
+	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
+		return fmt.Errorf("create workflows directory: %w", err)
+	}
+
+	for _, file := range files {
+		content, err := readTemplate(file.source)
+		if err != nil {
+			return fmt.Errorf("read release template %s: %w", file.source, err)
+		}
+		if file.source == "t_goreleaser.yaml" {
+			// GoReleaser自身が展開する {{ .Tag }} は残し、名前の差し込み箇所だけを置き換える。
+			content = replacer.Replace(content)
+		}
+
+		if err := writeFile(filepath.Join(projectDir, file.destination), content); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// writeFile は生成した内容を指定のファイルに保存する。
 func writeFile(path string, content string) error {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
@@ -139,18 +240,21 @@ func writeFile(path string, content string) error {
 	return nil
 }
 
+// readTemplate はバイナリに埋め込んだテンプレートを読み込む。
 func readTemplate(name string) (string, error) {
-	content, err := templateFS.ReadFile(filepath.Join("templates", name))
+	content, err := templateFS.ReadFile(path.Join("templates", name))
 	if err != nil {
 		return "", err
 	}
 	return string(content), nil
 }
 
+// renderTemplate は標準テンプレートのプロジェクト名を置き換える。
 func renderTemplate(content string, projectName string) string {
 	return strings.ReplaceAll(content, projectNamePlaceholder, projectName)
 }
 
+// runCommand はシェルを経由せず引数を個別に渡し、指定したディレクトリでコマンドを実行する。
 func runCommand(dir string, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
